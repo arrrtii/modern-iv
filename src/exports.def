@@ -1,0 +1,11 @@
+LIBRARY d3d9
+EXPORTS
+    Direct3DCreate9            = ModernIV_Direct3DCreate9            @1
+    Direct3DCreate9Ex          = ModernIV_Direct3DCreate9Ex          @2
+    D3DPERF_BeginEvent         = ModernIV_D3DPERF_BeginEvent         @3
+    D3DPERF_EndEvent           = ModernIV_D3DPERF_EndEvent           @4
+    D3DPERF_SetMarker          = ModernIV_D3DPERF_SetMarker          @5
+    D3DPERF_SetRegion          = ModernIV_D3DPERF_SetRegion          @6
+    D3DPERF_QueryRepeatFrame   = ModernIV_D3DPERF_QueryRepeatFrame   @7
+    D3DPERF_SetOptions         = ModernIV_D3DPERF_SetOptions         @8
+    D3DPERF_GetStatus          = ModernIV_D3DPERF_GetStatus          @9
