@@ -144,7 +144,9 @@ HRESULT STDMETHODCALLTYPE ProxyDirect3D9::CheckDeviceType(UINT Adapter, D3DDEVTY
 
 HRESULT STDMETHODCALLTYPE ProxyDirect3D9::CheckDeviceFormat(UINT Adapter, D3DDEVTYPE DeviceType, D3DFORMAT AdapterFormat, DWORD Usage, D3DRESOURCETYPE RType, D3DFORMAT CheckFormat) {
     const HRESULT hr = m_real->CheckDeviceFormat(Adapter, DeviceType, AdapterFormat, Usage, RType, CheckFormat);
-    Profiler::Get().RecordCheckDeviceFormat(CheckFormat, Usage, RType, hr);
+    if (Config::Get().enableTelemetry) {
+        Profiler::Get().RecordCheckDeviceFormat(CheckFormat, Usage, RType, hr);
+    }
     return hr;
 }
 
@@ -182,7 +184,9 @@ HRESULT STDMETHODCALLTYPE ProxyDirect3D9::CreateDevice(
     if (!s_probedEngine) {
         s_probedEngine = true;
         EngineInfo info = EngineProbe::InspectCurrentProcess();
-        EngineProbe::ProbeKnown12059RenderPhases(info);
+        if (Config::Get().enableTelemetry) {
+            EngineProbe::ProbeKnown12059RenderPhases(info);
+        }
         EngineProbe::Apply12059FramePacerUnlock(info, Config::Get().unlockFramePacer);
         EngineProbe::Apply12059CutsceneCameraFix(info, Config::Get().fixCutsceneCamera);
         RenderPhases::Install(info);

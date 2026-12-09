@@ -158,6 +158,47 @@ private:
     std::atomic<ULONG> m_refCount{1};
 };
 
+// Transparent D3DPOOL_MANAGED IndexBuffer emulation for D3D9Ex (protects mods & older patches)
+class ProxyManagedIndexBuffer9 final : public IDirect3DIndexBuffer9 {
+public:
+    ProxyManagedIndexBuffer9(IDirect3DIndexBuffer9* realDefaultIB, ProxyDirect3DDevice9* device,
+                             UINT length, DWORD origUsage, D3DFORMAT format);
+    ~ProxyManagedIndexBuffer9();
+
+    IDirect3DIndexBuffer9* GetRealIB() const { return m_real; }
+    static const void* GetVptr();
+    void SyncToGpuIfDirty();
+
+    // IUnknown
+    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void** ppvObj) override;
+    ULONG   STDMETHODCALLTYPE AddRef() override;
+    ULONG   STDMETHODCALLTYPE Release() override;
+    // IDirect3DResource9
+    HRESULT         STDMETHODCALLTYPE GetDevice(IDirect3DDevice9** ppDevice) override;
+    HRESULT         STDMETHODCALLTYPE SetPrivateData(REFGUID refguid, CONST void* pData, DWORD SizeOfData, DWORD Flags) override;
+    HRESULT         STDMETHODCALLTYPE GetPrivateData(REFGUID refguid, void* pData, DWORD* pSizeOfData) override;
+    HRESULT         STDMETHODCALLTYPE FreePrivateData(REFGUID refguid) override;
+    DWORD           STDMETHODCALLTYPE SetPriority(DWORD PriorityNew) override;
+    DWORD           STDMETHODCALLTYPE GetPriority() override;
+    void            STDMETHODCALLTYPE PreLoad() override;
+    D3DRESOURCETYPE STDMETHODCALLTYPE GetType() override;
+    // IDirect3DIndexBuffer9
+    HRESULT STDMETHODCALLTYPE Lock(UINT OffsetToLock, UINT SizeToLock, void** ppbData, DWORD Flags) override;
+    HRESULT STDMETHODCALLTYPE Unlock() override;
+    HRESULT STDMETHODCALLTYPE GetDesc(D3DINDEXBUFFER_DESC* pDesc) override;
+
+private:
+    IDirect3DIndexBuffer9* m_real = nullptr;
+    ProxyDirect3DDevice9* m_device = nullptr;
+    UINT m_length = 0;
+    DWORD m_origUsage = 0;
+    D3DFORMAT m_format = D3DFMT_INDEX16;
+    std::vector<uint8_t> m_cpuShadow;
+    bool m_dirty = false;
+    bool m_lockReadOnly = false;
+    std::atomic<ULONG> m_refCount{1};
+};
+
 class ProxyDirect3DDevice9 final : public IDirect3DDevice9 {
 public:
     ProxyDirect3DDevice9(IDirect3DDevice9* real, ProxyDirect3D9* parent,
@@ -168,7 +209,9 @@ public:
     void FlushDirtyConstants();
     bool IsEx() const { return m_realEx != nullptr; }
     bool IsMainHal() const { return m_isMainHal; }
+    bool IsTelemetryEnabled() const { return m_telemetry; }
     void OnManagedVertexBufferDestroyed(ProxyManagedVertexBuffer9* vb);
+    void OnManagedIndexBufferDestroyed(ProxyManagedIndexBuffer9* ib);
     void OnPooledVertexBufferDestroyed(PooledVertexBuffer9* vb);
     void OnPooledIndexBufferDestroyed(PooledIndexBuffer9* ib);
     void OnImplicitSwapChainDestroyed(ProxySwapChain9* sc);
@@ -323,12 +366,17 @@ private:
     std::unique_ptr<D3D9BufferPool> m_bufferPool;
     std::atomic<DWORD> m_activeDeviceTid{0};
     std::atomic<bool> m_hasManagedVBs{false};
+    std::atomic<bool> m_hasManagedIBs{false};
     std::atomic<bool> m_hasPooledVBs{false};
     std::atomic<bool> m_hasPooledIBs{false};
     std::unordered_map<IDirect3DVertexBuffer9*, ProxyManagedVertexBuffer9*> m_managedByProxy;
     std::unordered_map<IDirect3DVertexBuffer9*, ProxyManagedVertexBuffer9*> m_managedByReal;
+    std::unordered_map<IDirect3DIndexBuffer9*, ProxyManagedIndexBuffer9*> m_managedIbByProxy;
+    std::unordered_map<IDirect3DIndexBuffer9*, ProxyManagedIndexBuffer9*> m_managedIbByReal;
     std::unordered_map<IDirect3DVertexBuffer9*, PooledVertexBuffer9*> m_pooledVbByReal;
     std::unordered_map<IDirect3DIndexBuffer9*, PooledIndexBuffer9*> m_pooledIbByReal;
+    std::atomic<uint32_t> m_managedAllocLogCount{0};
+    std::atomic<bool> m_warnedManagedTexEx{false};
 
     // Shadow state (read-only telemetry simulation / optimization cache)
     static constexpr uint32_t kMaxRS = 256;

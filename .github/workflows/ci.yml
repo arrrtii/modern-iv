@@ -1,0 +1,45 @@
+name: CI
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+
+jobs:
+  build-win32:
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Configure CMake (Win32 x86)
+        shell: pwsh
+        run: cmake -B build -A Win32 -DMODERN_IV_BUILD_TESTS=ON
+
+      - name: Build Release (Win32 x86)
+        shell: pwsh
+        run: cmake --build build --config Release
+
+      - name: Verify PE architecture, exports, VersionInfo, and static CRT (/MT)
+        shell: pwsh
+        run: .\scripts\verify_dll.ps1 -DllPath .\build\Release\d3d9.dll
+
+      - name: Run standalone DLL smoke test
+        shell: pwsh
+        run: .\build\Release\modern_iv_smoke_test.exe .\build\Release\d3d9.dll
+
+      - name: Build Debug (Win32 x86)
+        shell: pwsh
+        run: cmake --build build --config Debug
+
+      - name: Upload Release d3d9.dll artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: modern-iv-dx9-win32
+          path: |
+            build/Release/d3d9.dll
+            modern-iv.ini
+            README.md
+            LICENSE

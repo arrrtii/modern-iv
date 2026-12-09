@@ -1,6 +1,7 @@
 #include "telemetry/profiler.hpp"
 #include "core/config.hpp"
 #include "core/log.hpp"
+#include "core/version.hpp"
 #include "engine/render_phases.hpp"
 #include "renderer/d3d9_buffer_pool.hpp"
 
@@ -211,17 +212,21 @@ void Profiler::Init() {
     if (m_initialized) return;
     QueryPerformanceFrequency(&m_qpcFreq);
     QueryPerformanceCounter(&m_qpcOrigin);
-    m_frames.reserve(32768);
+    if (Config::Get().enableTelemetry) {
+        m_frames.reserve(32768);
+    }
     m_initialized = true;
 
-    using FnNtQueryTimerResolution = LONG(NTAPI*)(PULONG, PULONG, PULONG);
-    if (HMODULE ntdll = GetModuleHandleA("ntdll.dll")) {
-        auto fn = reinterpret_cast<FnNtQueryTimerResolution>(GetProcAddress(ntdll, "NtQueryTimerResolution"));
-        if (fn) {
-            ULONG minRes = 0, maxRes = 0, curRes = 0;
-            if (fn(&minRes, &maxRes, &curRes) == 0) {
-                Logger::Info("TimerResolution: current=%.3f ms (min=%.3f ms, max=%.3f ms)",
-                             curRes / 10000.0, minRes / 10000.0, maxRes / 10000.0);
+    if (Config::Get().enableTelemetry) {
+        using FnNtQueryTimerResolution = LONG(NTAPI*)(PULONG, PULONG, PULONG);
+        if (HMODULE ntdll = GetModuleHandleA("ntdll.dll")) {
+            auto fn = reinterpret_cast<FnNtQueryTimerResolution>(GetProcAddress(ntdll, "NtQueryTimerResolution"));
+            if (fn) {
+                ULONG minRes = 0, maxRes = 0, curRes = 0;
+                if (fn(&minRes, &maxRes, &curRes) == 0) {
+                    Logger::Info("TimerResolution: current=%.3f ms (min=%.3f ms, max=%.3f ms)",
+                                 curRes / 10000.0, minRes / 10000.0, maxRes / 10000.0);
+                }
             }
         }
     }
@@ -480,6 +485,9 @@ void Profiler::RecordD3DPerfEvent(const wchar_t* name) {
 }
 
 void Profiler::FlushReport(const char* reason) {
+    if (!Config::Get().enableTelemetry) {
+        return;
+    }
     std::lock_guard<std::mutex> lock(m_mutex);
     if (m_frames.empty()) {
         Logger::Warn("Profiler::FlushReport(%s): 0 frames recorded (curFrame draws=%u, DIP=%u, SetRS=%u, VS=%llu, PS=%llu, AvailMemCalls=%u)",
@@ -502,7 +510,7 @@ void Profiler::FlushReport(const char* reason) {
         return;
     }
 
-    std::fprintf(f, "modern-iv Phase 0 Telemetry Report (flush reason: %s)\n", reason);
+    std::fprintf(f, "modern-iv v%s Telemetry Report (flush reason: %s)\n", MODERN_IV_VERSION_STR, reason);
     std::fprintf(f, "=====================================================\n");
     std::fprintf(f, "Device: %s\n", m_deviceSummary.c_str());
     std::fprintf(f, "Device Resets: %u\n", m_resetCount);

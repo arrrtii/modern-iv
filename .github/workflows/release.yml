@@ -1,0 +1,76 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to build and publish (e.g. v0.1.0)"
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  build-and-release:
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Determine release tag
+        id: meta
+        shell: pwsh
+        run: |
+          if ("${{ github.event_name }}" -eq "workflow_dispatch") {
+            $tag = "${{ inputs.tag }}"
+          } else {
+            $tag = "${{ github.ref_name }}"
+          }
+          if (-not $tag) { throw "Release tag could not be determined" }
+          Write-Output "tag=$tag" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          Write-Host "Building release for tag: $tag"
+
+      - name: Configure CMake (Win32 x86)
+        shell: pwsh
+        run: cmake -B build -A Win32 -DMODERN_IV_BUILD_TESTS=ON
+
+      - name: Build Release (Win32 x86)
+        shell: pwsh
+        run: cmake --build build --config Release
+
+      - name: Verify PE architecture, exports, VersionInfo, and static CRT (/MT)
+        shell: pwsh
+        run: .\scripts\verify_dll.ps1 -DllPath .\build\Release\d3d9.dll
+
+      - name: Run standalone DLL smoke test
+        shell: pwsh
+        run: .\build\Release\modern_iv_smoke_test.exe .\build\Release\d3d9.dll
+
+      - name: Package release zip, checksums, and notes
+        shell: pwsh
+        run: .\scripts\package_release.ps1 -Tag "${{ steps.meta.outputs.tag }}" -DllPath .\build\Release\d3d9.dll -OutDir dist
+
+      - name: Create or update GitHub Release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $tag = "${{ steps.meta.outputs.tag }}"
+          $zipPath = "dist\modern-iv-$tag-dx9-win32.zip"
+          $sumsPath = "dist\SHA256SUMS.txt"
+          $notesPath = "dist\release-notes.md"
+
+          gh release view $tag 2>$null | Out-Null
+          if ($LASTEXITCODE -eq 0) {
+            gh release edit $tag --title "modern-iv $tag (Direct3D 9 / D3D9Ex)" --notes-file $notesPath
+            gh release upload $tag $zipPath $sumsPath --clobber
+          } else {
+            gh release create $tag $zipPath $sumsPath `
+              --title "modern-iv $tag (Direct3D 9 / D3D9Ex)" `
+              --notes-file $notesPath
+          }

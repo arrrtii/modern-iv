@@ -177,7 +177,9 @@ HRESULT STDMETHODCALLTYPE ProxyStateBlock9::Capture() {
 }
 
 HRESULT STDMETHODCALLTYPE ProxyStateBlock9::Apply() {
-    ++Profiler::Get().CurFrame().stateBlockApply;
+    if (m_device && m_device->IsTelemetryEnabled()) {
+        ++Profiler::Get().CurFrame().stateBlockApply;
+    }
     const HRESULT hr = m_real->Apply();
     if (m_device) {
         m_device->InvalidateShadowState();
@@ -240,11 +242,16 @@ ULONG STDMETHODCALLTYPE ProxySwapChain9::Release() {
 }
 
 HRESULT STDMETHODCALLTYPE ProxySwapChain9::Present(CONST RECT* pSourceRect, CONST RECT* pDestRect, HWND hDestWindowOverride, CONST RGNDATA* pDirtyRegion, DWORD dwFlags) {
-    auto& prof = Profiler::Get();
-    prof.RecordDeviceThread(GetCurrentThreadId(), "SwapChain::Present");
-    prof.OnPresentBegin();
+    const bool telemetry = m_device && m_device->IsTelemetryEnabled();
+    if (telemetry) {
+        auto& prof = Profiler::Get();
+        prof.RecordDeviceThread(GetCurrentThreadId(), "SwapChain::Present");
+        prof.OnPresentBegin();
+    }
     const HRESULT hr = m_real->Present(pSourceRect, pDestRect, hDestWindowOverride, pDirtyRegion, dwFlags);
-    prof.OnPresentEnd();
+    if (telemetry) {
+        Profiler::Get().OnPresentEnd();
+    }
     if (m_device) m_device->OnPresentTick();
     FramePacer::WaitForNextFrame();
     return (hr == S_PRESENT_OCCLUDED) ? S_OK : hr;
@@ -404,6 +411,132 @@ HRESULT STDMETHODCALLTYPE ProxyManagedVertexBuffer9::GetDesc(D3DVERTEXBUFFER_DES
 }
 
 // -----------------------------------------------------------------------------
+// ProxyManagedIndexBuffer9 (D3DPOOL_MANAGED emulation for D3D9Ex)
+// -----------------------------------------------------------------------------
+namespace {
+std::atomic<const void*> g_managedIbVptr{nullptr};
+} // namespace
+
+const void* ProxyManagedIndexBuffer9::GetVptr() {
+    return g_managedIbVptr.load(std::memory_order_relaxed);
+}
+
+ProxyManagedIndexBuffer9::ProxyManagedIndexBuffer9(
+    IDirect3DIndexBuffer9* realDefaultIB, ProxyDirect3DDevice9* device,
+    UINT length, DWORD origUsage, D3DFORMAT format)
+    : m_real(realDefaultIB), m_device(device), m_length(length), m_origUsage(origUsage), m_format(format),
+      m_cpuShadow(length, 0)
+{
+    if (!g_managedIbVptr.load(std::memory_order_relaxed)) {
+        g_managedIbVptr.store(*reinterpret_cast<void* const*>(this), std::memory_order_relaxed);
+    }
+    if (m_device) m_device->AddRef();
+}
+
+ProxyManagedIndexBuffer9::~ProxyManagedIndexBuffer9() {
+    if (m_device) {
+        m_device->OnManagedIndexBufferDestroyed(this);
+    }
+    if (m_real) {
+        m_real->Release();
+        m_real = nullptr;
+    }
+    if (m_device) {
+        m_device->Release();
+        m_device = nullptr;
+    }
+}
+
+void ProxyManagedIndexBuffer9::SyncToGpuIfDirty() {
+    if (!m_dirty || !m_real || m_cpuShadow.empty()) return;
+    void* dst = nullptr;
+    if (SUCCEEDED(m_real->Lock(0, m_length, &dst, D3DLOCK_DISCARD)) && dst) {
+        std::memcpy(dst, m_cpuShadow.data(), m_length);
+        m_real->Unlock();
+        m_dirty = false;
+    }
+}
+
+HRESULT STDMETHODCALLTYPE ProxyManagedIndexBuffer9::QueryInterface(REFIID riid, void** ppvObj) {
+    if (!ppvObj) return E_POINTER;
+    if (riid == __uuidof(IUnknown) || riid == __uuidof(IDirect3DResource9) || riid == __uuidof(IDirect3DIndexBuffer9)) {
+        *ppvObj = this;
+        AddRef();
+        return S_OK;
+    }
+    return m_real->QueryInterface(riid, ppvObj);
+}
+
+ULONG STDMETHODCALLTYPE ProxyManagedIndexBuffer9::AddRef() { return ++m_refCount; }
+
+ULONG STDMETHODCALLTYPE ProxyManagedIndexBuffer9::Release() {
+    const ULONG refs = --m_refCount;
+    if (refs == 0) {
+        delete this;
+    }
+    return refs;
+}
+
+HRESULT STDMETHODCALLTYPE ProxyManagedIndexBuffer9::GetDevice(IDirect3DDevice9** ppDevice) {
+    if (!ppDevice) return D3DERR_INVALIDCALL;
+    *ppDevice = m_device;
+    if (m_device) m_device->AddRef();
+    return S_OK;
+}
+
+HRESULT STDMETHODCALLTYPE ProxyManagedIndexBuffer9::SetPrivateData(REFGUID refguid, CONST void* pData, DWORD SizeOfData, DWORD Flags) {
+    return m_real->SetPrivateData(refguid, pData, SizeOfData, Flags);
+}
+HRESULT STDMETHODCALLTYPE ProxyManagedIndexBuffer9::GetPrivateData(REFGUID refguid, void* pData, DWORD* pSizeOfData) {
+    return m_real->GetPrivateData(refguid, pData, pSizeOfData);
+}
+HRESULT STDMETHODCALLTYPE ProxyManagedIndexBuffer9::FreePrivateData(REFGUID refguid) {
+    return m_real->FreePrivateData(refguid);
+}
+DWORD STDMETHODCALLTYPE ProxyManagedIndexBuffer9::SetPriority(DWORD PriorityNew) {
+    return m_real->SetPriority(PriorityNew);
+}
+DWORD STDMETHODCALLTYPE ProxyManagedIndexBuffer9::GetPriority() {
+    return m_real->GetPriority();
+}
+void STDMETHODCALLTYPE ProxyManagedIndexBuffer9::PreLoad() {
+    SyncToGpuIfDirty();
+    m_real->PreLoad();
+}
+D3DRESOURCETYPE STDMETHODCALLTYPE ProxyManagedIndexBuffer9::GetType() {
+    return D3DRTYPE_INDEXBUFFER;
+}
+
+HRESULT STDMETHODCALLTYPE ProxyManagedIndexBuffer9::Lock(UINT OffsetToLock, UINT SizeToLock, void** ppbData, DWORD Flags) {
+    if (!ppbData || OffsetToLock > m_length) return D3DERR_INVALIDCALL;
+    const UINT effectiveSize = (SizeToLock == 0) ? (m_length - OffsetToLock) : SizeToLock;
+    if (OffsetToLock + effectiveSize > m_length) return D3DERR_INVALIDCALL;
+    *ppbData = m_cpuShadow.data() + OffsetToLock;
+    m_lockReadOnly = (Flags & D3DLOCK_READONLY) != 0;
+    return S_OK;
+}
+
+HRESULT STDMETHODCALLTYPE ProxyManagedIndexBuffer9::Unlock() {
+    if (!m_lockReadOnly) {
+        m_dirty = true;
+        SyncToGpuIfDirty();
+    }
+    return S_OK;
+}
+
+HRESULT STDMETHODCALLTYPE ProxyManagedIndexBuffer9::GetDesc(D3DINDEXBUFFER_DESC* pDesc) {
+    if (!pDesc) return D3DERR_INVALIDCALL;
+    const HRESULT hr = m_real->GetDesc(pDesc);
+    if (SUCCEEDED(hr)) {
+        pDesc->Pool = D3DPOOL_MANAGED;
+        pDesc->Usage = m_origUsage;
+        pDesc->Format = m_format;
+        pDesc->Size = m_length;
+    }
+    return hr;
+}
+
+// -----------------------------------------------------------------------------
 // ProxyDirect3DDevice9
 // -----------------------------------------------------------------------------
 ProxyDirect3DDevice9::ProxyDirect3DDevice9(
@@ -462,6 +595,15 @@ void ProxyDirect3DDevice9::OnManagedVertexBufferDestroyed(ProxyManagedVertexBuff
         m_managedByReal.erase(vb->GetRealVB());
     }
     m_hasManagedVBs.store(!m_managedByProxy.empty(), std::memory_order_relaxed);
+}
+
+void ProxyDirect3DDevice9::OnManagedIndexBufferDestroyed(ProxyManagedIndexBuffer9* ib) {
+    std::lock_guard<std::mutex> lock(m_auxMutex);
+    m_managedIbByProxy.erase(ib);
+    if (ib && ib->GetRealIB()) {
+        m_managedIbByReal.erase(ib->GetRealIB());
+    }
+    m_hasManagedIBs.store(!m_managedIbByProxy.empty(), std::memory_order_relaxed);
 }
 
 void ProxyDirect3DDevice9::OnPooledVertexBufferDestroyed(PooledVertexBuffer9* vb) {
@@ -538,11 +680,19 @@ IDirect3DIndexBuffer9* ProxyDirect3DDevice9::UnwrapIndexBuffer(IDirect3DIndexBuf
     if (vptr == PooledIndexBuffer9::GetVptr() && vptr != nullptr) {
         return static_cast<PooledIndexBuffer9*>(ib)->GetReal();
     }
+    if (vptr == ProxyManagedIndexBuffer9::GetVptr() && vptr != nullptr) {
+        auto* managed = static_cast<ProxyManagedIndexBuffer9*>(ib);
+        managed->SyncToGpuIfDirty();
+        return managed->GetRealIB();
+    }
     return ib;
 }
 
 IDirect3DIndexBuffer9* ProxyDirect3DDevice9::WrapIndexBufferIfProxied(IDirect3DIndexBuffer9* realIb) {
-    if (!realIb || !m_hasPooledIBs.load(std::memory_order_relaxed)) {
+    if (!realIb) return nullptr;
+    const bool hasAny = m_hasPooledIBs.load(std::memory_order_relaxed) ||
+                        m_hasManagedIBs.load(std::memory_order_relaxed);
+    if (!hasAny) {
         return realIb;
     }
     std::lock_guard<std::mutex> lock(m_auxMutex);
@@ -552,10 +702,19 @@ IDirect3DIndexBuffer9* ProxyDirect3DDevice9::WrapIndexBufferIfProxied(IDirect3DI
         it->second->AddRef();
         return it->second;
     }
+    auto mit = m_managedIbByReal.find(realIb);
+    if (mit != m_managedIbByReal.end()) {
+        realIb->Release();
+        mit->second->AddRef();
+        return mit->second;
+    }
     return realIb;
 }
 
 void ProxyDirect3DDevice9::LogManagedAllocation(const char* kind, uint32_t lengthOrW, uint32_t h, DWORD usage, DWORD fvfOrFmt, void* retAddr) {
+    if (!m_telemetry && m_managedAllocLogCount.fetch_add(1, std::memory_order_relaxed) >= 8) {
+        return;
+    }
     HMODULE mod = nullptr;
     char modName[MAX_PATH] = "unknown";
     uintptr_t rva = 0;
@@ -705,8 +864,13 @@ HRESULT STDMETHODCALLTYPE ProxyDirect3DDevice9::TestCooperativeLevel() {
 }
 
 UINT STDMETHODCALLTYPE ProxyDirect3DDevice9::GetAvailableTextureMem() {
-    const UINT mem = m_real->GetAvailableTextureMem();
-    Profiler::Get().RecordAvailableTextureMem(mem);
+    const int overrideMB = Config::Get().reportedVramMB;
+    const UINT mem = (overrideMB > 0)
+                         ? (static_cast<UINT>(overrideMB) * 1024u * 1024u)
+                         : m_real->GetAvailableTextureMem();
+    if (m_telemetry) {
+        Profiler::Get().RecordAvailableTextureMem(mem);
+    }
     return mem;
 }
 
@@ -872,11 +1036,15 @@ HRESULT STDMETHODCALLTYPE ProxyDirect3DDevice9::Reset(D3DPRESENT_PARAMETERS* pPr
 }
 
 HRESULT STDMETHODCALLTYPE ProxyDirect3DDevice9::Present(CONST RECT* pSourceRect, CONST RECT* pDestRect, HWND hDestWindowOverride, CONST RGNDATA* pDirtyRegion) {
-    auto& prof = Profiler::Get();
-    prof.RecordDeviceThread(GetCurrentThreadId(), "Device::Present");
-    prof.OnPresentBegin();
+    if (m_telemetry) {
+        auto& prof = Profiler::Get();
+        prof.RecordDeviceThread(GetCurrentThreadId(), "Device::Present");
+        prof.OnPresentBegin();
+    }
     const HRESULT hr = m_real->Present(pSourceRect, pDestRect, hDestWindowOverride, pDirtyRegion);
-    prof.OnPresentEnd();
+    if (m_telemetry) {
+        Profiler::Get().OnPresentEnd();
+    }
     OnPresentTick();
     FramePacer::WaitForNextFrame();
     return (hr == S_PRESENT_OCCLUDED) ? S_OK : hr;
@@ -903,17 +1071,17 @@ void STDMETHODCALLTYPE ProxyDirect3DDevice9::GetGammaRamp(UINT iSwapChain, D3DGA
 }
 
 HRESULT STDMETHODCALLTYPE ProxyDirect3DDevice9::CreateTexture(UINT Width, UINT Height, UINT Levels, DWORD Usage, D3DFORMAT Format, D3DPOOL Pool, IDirect3DTexture9** ppTexture, HANDLE* pSharedHandle) {
-    if (!m_telemetry) {
-        if (Pool == D3DPOOL_MANAGED) {
-            LogManagedAllocation("Texture", Width, Height, Usage, static_cast<DWORD>(Format), _ReturnAddress());
+    if (Pool == D3DPOOL_MANAGED) {
+        LogManagedAllocation("Texture", Width, Height, Usage, static_cast<DWORD>(Format), _ReturnAddress());
+        if (m_realEx && !m_warnedManagedTexEx.exchange(true, std::memory_order_relaxed)) {
+            Logger::Warn("D3D9Ex: A caller requested a D3DPOOL_MANAGED texture (%ux%u). If a third-party mod requires managed textures, set UseD3D9Ex=0 in modern-iv.ini.", Width, Height);
         }
+    }
+    if (!m_telemetry) {
         return m_real->CreateTexture(Width, Height, Levels, Usage, Format, Pool, ppTexture, pSharedHandle);
     }
     ScopedConcurrencyGuard cg(m_activeDeviceTid, m_isMainHal, "CreateTexture");
     Profiler::Get().RecordDeviceThread(GetCurrentThreadId(), "CreateTexture");
-    if (Pool == D3DPOOL_MANAGED) {
-        LogManagedAllocation("Texture", Width, Height, Usage, static_cast<DWORD>(Format), _ReturnAddress());
-    }
     LARGE_INTEGER t0{}, t1{};
     QueryPerformanceCounter(&t0);
     const HRESULT hr = m_real->CreateTexture(Width, Height, Levels, Usage, Format, Pool, ppTexture, pSharedHandle);
@@ -932,7 +1100,7 @@ HRESULT STDMETHODCALLTYPE ProxyDirect3DDevice9::CreateVolumeTexture(UINT Width, 
         LogManagedAllocation("VolumeTexture", Width, Height, Usage, static_cast<DWORD>(Format), _ReturnAddress());
     }
     const HRESULT hr = m_real->CreateVolumeTexture(Width, Height, Depth, Levels, Usage, Format, Pool, ppVolumeTexture, pSharedHandle);
-    if (SUCCEEDED(hr)) {
+    if (m_telemetry && SUCCEEDED(hr)) {
         Profiler::Get().RecordResourceCreate("VolumeTexture", Pool, Usage, Format, Width, Height);
     }
     return hr;
@@ -943,7 +1111,7 @@ HRESULT STDMETHODCALLTYPE ProxyDirect3DDevice9::CreateCubeTexture(UINT EdgeLengt
         LogManagedAllocation("CubeTexture", EdgeLength, EdgeLength, Usage, static_cast<DWORD>(Format), _ReturnAddress());
     }
     const HRESULT hr = m_real->CreateCubeTexture(EdgeLength, Levels, Usage, Format, Pool, ppCubeTexture, pSharedHandle);
-    if (SUCCEEDED(hr)) {
+    if (m_telemetry && SUCCEEDED(hr)) {
         Profiler::Get().RecordResourceCreate("CubeTexture", Pool, Usage, Format, EdgeLength, EdgeLength);
     }
     return hr;
@@ -1033,6 +1201,25 @@ HRESULT STDMETHODCALLTYPE ProxyDirect3DDevice9::CreateVertexBuffer(UINT Length, 
 HRESULT STDMETHODCALLTYPE ProxyDirect3DDevice9::CreateIndexBuffer(UINT Length, DWORD Usage, D3DFORMAT Format, D3DPOOL Pool, IDirect3DIndexBuffer9** ppIndexBuffer, HANDLE* pSharedHandle) {
     if (Pool == D3DPOOL_MANAGED) {
         LogManagedAllocation("IndexBuffer", Length, 1, Usage, static_cast<DWORD>(Format), _ReturnAddress());
+        if (m_realEx && ppIndexBuffer) {
+            IDirect3DIndexBuffer9* realIB = nullptr;
+            const DWORD defaultUsage = (Usage | D3DUSAGE_DYNAMIC) & ~D3DUSAGE_WRITEONLY;
+            const HRESULT hr = m_real->CreateIndexBuffer(Length, defaultUsage, Format, D3DPOOL_DEFAULT, &realIB, pSharedHandle);
+            if (SUCCEEDED(hr) && realIB) {
+                auto* proxyIB = new ProxyManagedIndexBuffer9(realIB, this, Length, Usage, Format);
+                {
+                    std::lock_guard<std::mutex> lock(m_auxMutex);
+                    m_managedIbByProxy[proxyIB] = proxyIB;
+                    m_managedIbByReal[realIB] = proxyIB;
+                    m_hasManagedIBs.store(true, std::memory_order_relaxed);
+                }
+                *ppIndexBuffer = proxyIB;
+                if (m_telemetry) Profiler::Get().RecordResourceCreate("IndexBuffer", Pool, Usage, Format, Length, 1);
+            } else {
+                *ppIndexBuffer = nullptr;
+            }
+            return hr;
+        }
     }
 
     const bool poolEligible = m_bufferPool && ppIndexBuffer &&
@@ -1097,7 +1284,7 @@ HRESULT STDMETHODCALLTYPE ProxyDirect3DDevice9::CreateIndexBuffer(UINT Length, D
 
 HRESULT STDMETHODCALLTYPE ProxyDirect3DDevice9::CreateRenderTarget(UINT Width, UINT Height, D3DFORMAT Format, D3DMULTISAMPLE_TYPE MultiSample, DWORD MultisampleQuality, BOOL Lockable, IDirect3DSurface9** ppSurface, HANDLE* pSharedHandle) {
     const HRESULT hr = m_real->CreateRenderTarget(Width, Height, Format, MultiSample, MultisampleQuality, Lockable, ppSurface, pSharedHandle);
-    if (SUCCEEDED(hr)) {
+    if (m_telemetry && SUCCEEDED(hr)) {
         Profiler::Get().RecordResourceCreate("RenderTarget", D3DPOOL_DEFAULT, D3DUSAGE_RENDERTARGET, Format, Width, Height);
     }
     return hr;
@@ -1105,7 +1292,7 @@ HRESULT STDMETHODCALLTYPE ProxyDirect3DDevice9::CreateRenderTarget(UINT Width, U
 
 HRESULT STDMETHODCALLTYPE ProxyDirect3DDevice9::CreateDepthStencilSurface(UINT Width, UINT Height, D3DFORMAT Format, D3DMULTISAMPLE_TYPE MultiSample, DWORD MultisampleQuality, BOOL Discard, IDirect3DSurface9** ppSurface, HANDLE* pSharedHandle) {
     const HRESULT hr = m_real->CreateDepthStencilSurface(Width, Height, Format, MultiSample, MultisampleQuality, Discard, ppSurface, pSharedHandle);
-    if (SUCCEEDED(hr)) {
+    if (m_telemetry && SUCCEEDED(hr)) {
         Profiler::Get().RecordResourceCreate("DepthStencil", D3DPOOL_DEFAULT, D3DUSAGE_DEPTHSTENCIL, Format, Width, Height);
     }
     return hr;
@@ -1128,7 +1315,7 @@ HRESULT STDMETHODCALLTYPE ProxyDirect3DDevice9::GetFrontBufferData(UINT iSwapCha
 }
 
 HRESULT STDMETHODCALLTYPE ProxyDirect3DDevice9::StretchRect(IDirect3DSurface9* pSourceSurface, CONST RECT* pSourceRect, IDirect3DSurface9* pDestSurface, CONST RECT* pDestRect, D3DTEXTUREFILTERTYPE Filter) {
-    ++Profiler::Get().CurFrame().stretchRect;
+    if (m_telemetry) ++Profiler::Get().CurFrame().stretchRect;
     return m_real->StretchRect(pSourceSurface, pSourceRect, pDestSurface, pDestRect, Filter);
 }
 
@@ -1138,7 +1325,7 @@ HRESULT STDMETHODCALLTYPE ProxyDirect3DDevice9::ColorFill(IDirect3DSurface9* pSu
 
 HRESULT STDMETHODCALLTYPE ProxyDirect3DDevice9::CreateOffscreenPlainSurface(UINT Width, UINT Height, D3DFORMAT Format, D3DPOOL Pool, IDirect3DSurface9** ppSurface, HANDLE* pSharedHandle) {
     const HRESULT hr = m_real->CreateOffscreenPlainSurface(Width, Height, Format, Pool, ppSurface, pSharedHandle);
-    if (SUCCEEDED(hr)) {
+    if (m_telemetry && SUCCEEDED(hr)) {
         Profiler::Get().RecordResourceCreate("OffscreenSurface", Pool, 0, Format, Width, Height);
     }
     return hr;
@@ -1294,7 +1481,7 @@ HRESULT STDMETHODCALLTYPE ProxyDirect3DDevice9::CreateStateBlock(D3DSTATEBLOCKTY
 
 HRESULT STDMETHODCALLTYPE ProxyDirect3DDevice9::BeginStateBlock() {
     FlushDirtyConstants();
-    ++Profiler::Get().CurFrame().stateBlockBegin;
+    if (m_telemetry) ++Profiler::Get().CurFrame().stateBlockBegin;
     m_inStateBlock = true;
     return m_real->BeginStateBlock();
 }
@@ -1528,7 +1715,7 @@ HRESULT STDMETHODCALLTYPE ProxyDirect3DDevice9::GetFVF(DWORD* pFVF) {
 
 HRESULT STDMETHODCALLTYPE ProxyDirect3DDevice9::CreateVertexShader(CONST DWORD* pFunction, IDirect3DVertexShader9** ppShader) {
     const HRESULT hr = m_real->CreateVertexShader(pFunction, ppShader);
-    if (SUCCEEDED(hr)) {
+    if (SUCCEEDED(hr) && (m_telemetry || Config::Get().dumpShaders)) {
         Profiler::Get().RecordShaderCreate(false, pFunction);
     }
     return hr;
@@ -1626,7 +1813,7 @@ HRESULT STDMETHODCALLTYPE ProxyDirect3DDevice9::GetVertexShaderConstantF(UINT St
 }
 
 HRESULT STDMETHODCALLTYPE ProxyDirect3DDevice9::SetVertexShaderConstantI(UINT StartRegister, CONST int* pConstantData, UINT Vector4iCount) {
-    ++Profiler::Get().CurFrame().setConstIB;
+    if (m_telemetry) ++Profiler::Get().CurFrame().setConstIB;
     return m_real->SetVertexShaderConstantI(StartRegister, pConstantData, Vector4iCount);
 }
 
@@ -1635,7 +1822,7 @@ HRESULT STDMETHODCALLTYPE ProxyDirect3DDevice9::GetVertexShaderConstantI(UINT St
 }
 
 HRESULT STDMETHODCALLTYPE ProxyDirect3DDevice9::SetVertexShaderConstantB(UINT StartRegister, CONST BOOL* pConstantData, UINT BoolCount) {
-    ++Profiler::Get().CurFrame().setConstIB;
+    if (m_telemetry) ++Profiler::Get().CurFrame().setConstIB;
     return m_real->SetVertexShaderConstantB(StartRegister, pConstantData, BoolCount);
 }
 
@@ -1704,7 +1891,7 @@ HRESULT STDMETHODCALLTYPE ProxyDirect3DDevice9::GetIndices(IDirect3DIndexBuffer9
 
 HRESULT STDMETHODCALLTYPE ProxyDirect3DDevice9::CreatePixelShader(CONST DWORD* pFunction, IDirect3DPixelShader9** ppShader) {
     const HRESULT hr = m_real->CreatePixelShader(pFunction, ppShader);
-    if (SUCCEEDED(hr)) {
+    if (SUCCEEDED(hr) && (m_telemetry || Config::Get().dumpShaders)) {
         Profiler::Get().RecordShaderCreate(true, pFunction);
     }
     return hr;
@@ -1802,7 +1989,7 @@ HRESULT STDMETHODCALLTYPE ProxyDirect3DDevice9::GetPixelShaderConstantF(UINT Sta
 }
 
 HRESULT STDMETHODCALLTYPE ProxyDirect3DDevice9::SetPixelShaderConstantI(UINT StartRegister, CONST int* pConstantData, UINT Vector4iCount) {
-    ++Profiler::Get().CurFrame().setConstIB;
+    if (m_telemetry) ++Profiler::Get().CurFrame().setConstIB;
     return m_real->SetPixelShaderConstantI(StartRegister, pConstantData, Vector4iCount);
 }
 
@@ -1811,7 +1998,7 @@ HRESULT STDMETHODCALLTYPE ProxyDirect3DDevice9::GetPixelShaderConstantI(UINT Sta
 }
 
 HRESULT STDMETHODCALLTYPE ProxyDirect3DDevice9::SetPixelShaderConstantB(UINT StartRegister, CONST BOOL* pConstantData, UINT BoolCount) {
-    ++Profiler::Get().CurFrame().setConstIB;
+    if (m_telemetry) ++Profiler::Get().CurFrame().setConstIB;
     return m_real->SetPixelShaderConstantB(StartRegister, pConstantData, BoolCount);
 }
 
@@ -1832,8 +2019,8 @@ HRESULT STDMETHODCALLTYPE ProxyDirect3DDevice9::DeletePatch(UINT Handle) {
 }
 
 HRESULT STDMETHODCALLTYPE ProxyDirect3DDevice9::CreateQuery(D3DQUERYTYPE Type, IDirect3DQuery9** ppQuery) {
-    if (!ppQuery) {
-        return m_real->CreateQuery(Type, nullptr);
+    if (!m_telemetry || !ppQuery) {
+        return m_real->CreateQuery(Type, ppQuery);
     }
     IDirect3DQuery9* realQuery = nullptr;
     const HRESULT hr = m_real->CreateQuery(Type, &realQuery);

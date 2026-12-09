@@ -5,6 +5,7 @@
 #include "core/frame_pacer.hpp"
 #include "core/intro_skip.hpp"
 #include "core/log.hpp"
+#include "core/version.hpp"
 #include "renderer/d3d9_proxy.hpp"
 #include "renderer/sys_d3d9.hpp"
 #include "telemetry/profiler.hpp"
@@ -30,9 +31,11 @@ std::string GetModuleDirectory(HMODULE mod) {
 void EnsureInitialized() {
     std::call_once(g_initOnce, []() {
         const std::string dir = GetModuleDirectory(g_selfModule);
-        modern_iv::Logger::Init(dir);
-        modern_iv::Logger::Info("modern-iv Phase 1 (standalone d3d9.dll optimizer) initializing...");
-        modern_iv::Config::Load(modern_iv::Logger::GetOutputDir());
+        const std::string fallbackDir = modern_iv::Logger::GetFallbackDir();
+        modern_iv::Config::Load(dir, fallbackDir);
+        modern_iv::Logger::Init(dir, modern_iv::Config::Get().enableLogging);
+        modern_iv::Logger::Info("modern-iv v%s (standalone D3D9Ex optimizer) initializing...", MODERN_IV_VERSION_STR);
+        modern_iv::Config::LogSummary();
         modern_iv::FramePacer::Init();
         modern_iv::Profiler::Get().Init();
         modern_iv::SystemD3D9::EnsureLoaded(g_selfModule);
@@ -43,12 +46,15 @@ void EnsureInitialized() {
 }
 } // namespace
 
-BOOL APIENTRY DllMain(HMODULE hModule, DWORD ul_reason_for_call, LPVOID /*lpReserved*/) {
+BOOL APIENTRY DllMain(HMODULE hModule, DWORD ul_reason_for_call, LPVOID lpReserved) {
     if (ul_reason_for_call == DLL_PROCESS_ATTACH) {
         // Keep DllMain strictly minimal (avoid loader lock hazards; lazy init on first export call)
         g_selfModule = hModule;
         DisableThreadLibraryCalls(hModule);
     } else if (ul_reason_for_call == DLL_PROCESS_DETACH) {
+        if (lpReserved == nullptr) {
+            modern_iv::FramePacer::Shutdown();
+        }
         modern_iv::Profiler::Get().FlushReport("DLL_PROCESS_DETACH");
         modern_iv::Logger::Shutdown();
     }
@@ -98,7 +104,9 @@ HRESULT WINAPI ModernIV_Direct3DCreate9Ex(UINT SDKVersion, IDirect3D9Ex** ppD3D)
 
 int WINAPI ModernIV_D3DPERF_BeginEvent(D3DCOLOR col, LPCWSTR wszName) {
     EnsureInitialized();
-    modern_iv::Profiler::Get().RecordD3DPerfEvent(wszName);
+    if (modern_iv::Config::Get().enableTelemetry) {
+        modern_iv::Profiler::Get().RecordD3DPerfEvent(wszName);
+    }
     const auto& sys = modern_iv::SystemD3D9::Get();
     return sys.D3DPERF_BeginEvent ? sys.D3DPERF_BeginEvent(col, wszName) : 0;
 }
@@ -111,15 +119,21 @@ int WINAPI ModernIV_D3DPERF_EndEvent() {
 
 void WINAPI ModernIV_D3DPERF_SetMarker(D3DCOLOR col, LPCWSTR wszName) {
     EnsureInitialized();
-    modern_iv::Profiler::Get().RecordD3DPerfEvent(wszName);
+    if (modern_iv::Config::Get().enableTelemetry) {
+        modern_iv::Profiler::Get().RecordD3DPerfEvent(wszName);
+    }
     const auto& sys = modern_iv::SystemD3D9::Get();
-    if (sys.D3DPERF_SetMarker) sys.D3DPERF_SetMarker(col, wszName);
+    if (sys.D3DPERF_SetMarker) {
+        sys.D3DPERF_SetMarker(col, wszName);
+    }
 }
 
 void WINAPI ModernIV_D3DPERF_SetRegion(D3DCOLOR col, LPCWSTR wszName) {
     EnsureInitialized();
     const auto& sys = modern_iv::SystemD3D9::Get();
-    if (sys.D3DPERF_SetRegion) sys.D3DPERF_SetRegion(col, wszName);
+    if (sys.D3DPERF_SetRegion) {
+        sys.D3DPERF_SetRegion(col, wszName);
+    }
 }
 
 BOOL WINAPI ModernIV_D3DPERF_QueryRepeatFrame() {
@@ -131,7 +145,9 @@ BOOL WINAPI ModernIV_D3DPERF_QueryRepeatFrame() {
 void WINAPI ModernIV_D3DPERF_SetOptions(DWORD dwOptions) {
     EnsureInitialized();
     const auto& sys = modern_iv::SystemD3D9::Get();
-    if (sys.D3DPERF_SetOptions) sys.D3DPERF_SetOptions(dwOptions);
+    if (sys.D3DPERF_SetOptions) {
+        sys.D3DPERF_SetOptions(dwOptions);
+    }
 }
 
 DWORD WINAPI ModernIV_D3DPERF_GetStatus() {

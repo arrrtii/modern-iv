@@ -3,6 +3,7 @@
 #include "core/log.hpp"
 
 #include <windows.h>
+#include <timeapi.h>
 
 #include <atomic>
 
@@ -12,14 +13,30 @@ namespace {
 LARGE_INTEGER g_freq{};
 LARGE_INTEGER g_lastFrame{};
 bool g_hasLast = false;
+bool g_timerPeriodActive = false;
 std::atomic<bool> g_qte30Active{false};
 bool g_prevF8Down = false;
+
+void SetHighResTimer(bool active) {
+    if (active && !g_timerPeriodActive) {
+        if (timeBeginPeriod(1) == TIMERR_NOERROR) {
+            g_timerPeriodActive = true;
+        }
+    } else if (!active && g_timerPeriodActive) {
+        timeEndPeriod(1);
+        g_timerPeriodActive = false;
+    }
+}
 } // namespace
 
 void FramePacer::Init() {
     QueryPerformanceFrequency(&g_freq);
     QueryPerformanceCounter(&g_lastFrame);
     g_hasLast = false;
+}
+
+void FramePacer::Shutdown() {
+    SetHighResTimer(false);
 }
 
 bool FramePacer::IsQte30FpsActive() {
@@ -48,9 +65,12 @@ void FramePacer::WaitForNextFrame() {
 
     const float limitFps = g_qte30Active.load(std::memory_order_relaxed) ? 30.0f : cfg.customFpsLimit;
     if (limitFps <= 0.0f || g_freq.QuadPart <= 0) {
+        SetHighResTimer(false);
         g_hasLast = false;
         return;
     }
+
+    SetHighResTimer(true);
 
     LARGE_INTEGER now{};
     QueryPerformanceCounter(&now);

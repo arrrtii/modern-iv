@@ -16,6 +16,18 @@ std::string g_outputDir;
 LARGE_INTEGER g_qpcFreq{};
 LARGE_INTEGER g_qpcStart{};
 
+bool IsDirectoryWritable(const std::string& dir) {
+    if (dir.empty()) return false;
+    const std::string probe = dir + "\\.modern-iv-write-test.tmp";
+    HANDLE h = CreateFileA(probe.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS,
+                           FILE_ATTRIBUTE_TEMPORARY | FILE_FLAG_DELETE_ON_CLOSE, nullptr);
+    if (h != INVALID_HANDLE_VALUE) {
+        CloseHandle(h);
+        return true;
+    }
+    return false;
+}
+
 void WriteLine(const char* level, const char* fmt, va_list args) {
     std::lock_guard<std::mutex> lock(g_logMutex);
     if (!g_logFile) {
@@ -38,26 +50,49 @@ void WriteLine(const char* level, const char* fmt, va_list args) {
 }
 } // namespace
 
-void Logger::Init(const std::string& baseDir) {
+std::string Logger::GetFallbackDir() {
+    char localAppData[MAX_PATH]{};
+    if (SUCCEEDED(SHGetFolderPathA(nullptr, CSIDL_LOCAL_APPDATA, nullptr, 0, localAppData))) {
+        return std::string(localAppData) + "\\modern-iv";
+    }
+    return {};
+}
+
+void Logger::Init(const std::string& baseDir, bool enableFileLog) {
     std::lock_guard<std::mutex> lock(g_logMutex);
-    if (g_logFile) {
+    if (!g_outputDir.empty()) {
         return;
     }
 
     QueryPerformanceFrequency(&g_qpcFreq);
     QueryPerformanceCounter(&g_qpcStart);
 
-    g_outputDir = baseDir;
-    std::string logPath = g_outputDir + "\\modern-iv.log";
-    g_logFile = std::fopen(logPath.c_str(), "w");
+    if (enableFileLog) {
+        g_outputDir = baseDir;
+        std::string logPath = g_outputDir + "\\modern-iv.log";
+        g_logFile = std::fopen(logPath.c_str(), "w");
 
-    if (!g_logFile) {
-        char localAppData[MAX_PATH]{};
-        if (SUCCEEDED(SHGetFolderPathA(nullptr, CSIDL_LOCAL_APPDATA, nullptr, 0, localAppData))) {
-            g_outputDir = std::string(localAppData) + "\\modern-iv";
-            CreateDirectoryA(g_outputDir.c_str(), nullptr);
-            logPath = g_outputDir + "\\modern-iv.log";
-            g_logFile = std::fopen(logPath.c_str(), "w");
+        if (!g_logFile) {
+            const std::string fallback = GetFallbackDir();
+            if (!fallback.empty()) {
+                CreateDirectoryA(fallback.c_str(), nullptr);
+                g_outputDir = fallback;
+                logPath = g_outputDir + "\\modern-iv.log";
+                g_logFile = std::fopen(logPath.c_str(), "w");
+            }
+        }
+    } else {
+        // Still resolve a writable output directory (for IntroSkip cache) without creating modern-iv.log
+        if (IsDirectoryWritable(baseDir)) {
+            g_outputDir = baseDir;
+        } else {
+            const std::string fallback = GetFallbackDir();
+            if (!fallback.empty()) {
+                CreateDirectoryA(fallback.c_str(), nullptr);
+                g_outputDir = fallback;
+            } else {
+                g_outputDir = baseDir;
+            }
         }
     }
 }

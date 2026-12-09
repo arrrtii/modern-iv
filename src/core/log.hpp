@@ -6,7 +6,8 @@ namespace modern_iv {
 
 class Logger {
 public:
-    static void Init(const std::string& baseDir);
+    static std::string GetFallbackDir();
+    static void Init(const std::string& baseDir, bool enableFileLog = true);
     static void Shutdown();
     static void Info(const char* fmt, ...);
     static void Warn(const char* fmt, ...);

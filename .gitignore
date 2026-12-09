@@ -1,4 +1,5 @@
 build/
+dist/
 out/
 *.user
 *.suo
@@ -10,3 +11,7 @@ out/
 *.dll
 .vs/
 CMakeUserPresets.json
+modern-iv-report.txt
+modern-iv-frames.csv
+modern-iv-loadingscreens.dat
+modern-iv-shaders/
